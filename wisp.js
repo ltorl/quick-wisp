@@ -350,7 +350,7 @@ process.on('uncaughtException', (err) => console.error('[quick-wisp]', err && er
 
 server.listen(PORT, HOST, () => {
   const wss = tls ? 'wss' : 'ws';
-  const addrs = new Set(['127.0.0.1']);
+  const addrs = new Set(['localhost', '127.0.0.1']);
   if (HOST !== '0.0.0.0' && HOST !== '::') { addrs.clear(); addrs.add(HOST); }
   else {
     for (const list of Object.values(os.networkInterfaces())) {

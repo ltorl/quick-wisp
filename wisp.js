@@ -349,7 +349,6 @@ server.on('clientError', (err, sock) => { try { sock.destroy(); } catch {} });
 process.on('uncaughtException', (err) => console.error('[quick-wisp]', err && err.message));
 
 server.listen(PORT, HOST, () => {
-  const web = tls ? 'https' : 'http';
   const wss = tls ? 'wss' : 'ws';
   const addrs = new Set(['127.0.0.1']);
   if (HOST !== '0.0.0.0' && HOST !== '::') { addrs.clear(); addrs.add(HOST); }
@@ -359,5 +358,5 @@ server.listen(PORT, HOST, () => {
     }
   }
   console.log(`quick-wisp listening on ${HOST}:${PORT}`);
-  for (const a of addrs) console.log(`  ${web}://${a}:${PORT}/   ->   ${wss}://${a}:${PORT}/`);
+  for (const a of addrs) console.log(`  ${wss}://${a}:${PORT}/`);
 });

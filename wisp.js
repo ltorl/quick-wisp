@@ -345,6 +345,11 @@ const server = tls
   : http.createServer(onRequest);
 
 server.on('upgrade', onUpgrade);
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') console.error(`[quick-wisp] port ${PORT} is already in use, try --port <other>`);
+  else console.error('[quick-wisp]', err.message);
+  process.exit(1);
+});
 server.on('clientError', (err, sock) => { try { sock.destroy(); } catch {} });
 process.on('uncaughtException', (err) => console.error('[quick-wisp]', err && err.message));
 

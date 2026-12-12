@@ -27,7 +27,7 @@ Listens on `0.0.0.0` by default, so it is reachable on `127.0.0.1`, `localhost` 
 |------|-----|---------|
 | `--port` | `PORT` | `8080` |
 | `--host` | `HOST` | `0.0.0.0` |
-| `--workers` | `WORKERS` | one per CPU core (`1` = single process, ~50 MB instead of ~50 MB per core) |
+| `--workers` | `WORKERS` | one per CPU core (each uses ~50 MB RAM; `1` = single process) |
 | `--cert` / `--key` | `TLS_CERT` / `TLS_KEY` | off (PEM paths; enables https/wss) |
 
 ## Multi-core

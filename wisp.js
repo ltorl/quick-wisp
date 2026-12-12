@@ -10,6 +10,9 @@
 //   TLS_CERT + TLS_KEY (paths to PEM files) to serve over https/wss.
 'use strict';
 
+// more threads for getaddrinfo (dns.lookup); must be set before the pool starts
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
+
 const http = require('http');
 const https = require('https');
 const net = require('net');
@@ -33,10 +36,16 @@ const HOST = arg('host') || process.env.HOST || '0.0.0.0';
 const TLS_CERT = arg('cert') || process.env.TLS_CERT;
 const TLS_KEY = arg('key') || process.env.TLS_KEY;
 
-const BUFFER = 128;                 // packets the server buffers per TCP stream
-const MAX_FRAME = 16 * 1024 * 1024; // max websocket message size
+const BUFFER = 256;                  // packets the client may send per TCP stream before a CONTINUE
+const CONTINUE_EVERY = BUFFER / 4;   // top the client back up early so it never stalls
+const WS_HIGH = 4 * 1024 * 1024;     // pause remote reads when this much is queued to the client
+const REMOTE_HIGH = 1024 * 1024;     // hold CONTINUE when this much is queued to a remote socket
+const SMALL = 1024;                  // payloads up to this size are copied into the frame header
+const MAX_FRAME = 16 * 1024 * 1024;  // max websocket message size
 const CONNECT_TIMEOUT = 10000;
+const DNS_TTL = 30000;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const LE = os.endianness() === 'LE';
 
 // ---------- wisp constants ----------
 const CONNECT = 0x01, DATA = 0x02, CONTINUE = 0x03, CLOSE = 0x04;
@@ -56,7 +65,55 @@ function errReason(err) {
   }
 }
 
-// ---------- minimal websocket (RFC 6455) ----------
+// ---------- cached dns lookup (drop-in for dns.lookup) ----------
+const dnsCache = new Map();
+const dnsPending = new Map();
+function lookup(host, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
+  else if (typeof opts === 'number') opts = { family: opts };
+  else if (!opts) opts = {};
+  const fam = opts.family === 4 || opts.family === 'IPv4' ? 4 : opts.family === 6 || opts.family === 'IPv6' ? 6 : 0;
+  const reply = (addrs) => {
+    if (opts.all) cb(null, addrs);
+    else cb(null, addrs[0].address, addrs[0].family);
+  };
+  const ip = net.isIP(host);
+  if (ip) return process.nextTick(reply, [{ address: host, family: ip }]);
+  const key = fam + host;
+  const hit = dnsCache.get(key);
+  if (hit && hit.exp > Date.now()) return process.nextTick(reply, hit.addrs);
+  let waiters = dnsPending.get(key);
+  if (waiters) return void waiters.push([reply, cb]);
+  dnsPending.set(key, (waiters = [[reply, cb]]));
+  dns.lookup(host, { family: fam, all: true }, (err, addrs) => {
+    dnsPending.delete(key);
+    if (!err && (!addrs || !addrs.length)) err = Object.assign(new Error('ENOTFOUND ' + host), { code: 'ENOTFOUND' });
+    if (!err) {
+      if (dnsCache.size > 2000) dnsCache.clear();
+      dnsCache.set(key, { exp: Date.now() + DNS_TTL, addrs });
+    }
+    for (const [ok, fail] of waiters) err ? fail(err) : ok(addrs);
+  });
+}
+
+// ---------- websocket (RFC 6455) ----------
+// XOR-unmask in place, 4 bytes at a time
+function unmask(buf, m) {
+  const len = buf.length;
+  let i = 0;
+  if (len >= 32) {
+    const lead = (4 - (buf.byteOffset & 3)) & 3;
+    for (; i < lead; i++) buf[i] ^= m[i & 3];
+    const b0 = m[i & 3], b1 = m[(i + 1) & 3], b2 = m[(i + 2) & 3], b3 = m[(i + 3) & 3];
+    const mw = LE ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) : (b3 | (b2 << 8) | (b1 << 16) | (b0 << 24));
+    const words = (len - i) >>> 2;
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset + i, words);
+    for (let w = 0; w < words; w++) u32[w] ^= mw;
+    i += words << 2;
+  }
+  for (; i < len; i++) buf[i] ^= m[i & 3];
+}
+
 class WebSocket {
   constructor(sock) {
     this.sock = sock;
@@ -65,9 +122,12 @@ class WebSocket {
     this.frags = [];
     this.fragOp = 0;
     this.closed = false;
+    this.corked = false;
     this.onmessage = () => {};
+    this.onbatch = () => {};
     this.onclose = () => {};
     this.ondrain = () => {};
+    this.uncork = () => { this.corked = false; this.sock.uncork(); };
     sock.setNoDelay(true);
     sock.setKeepAlive(true, 30000);
     sock.on('data', (d) => this.feed(d));
@@ -81,6 +141,7 @@ class WebSocket {
     this.chunks.push(d);
     this.size += d.length;
     while (!this.closed && this.parse());
+    this.onbatch();
   }
 
   peek(n) {
@@ -102,7 +163,7 @@ class WebSocket {
 
   parse() {
     if (this.size < 2) return false;
-    let b = this.peek(Math.min(this.size, 14));
+    const b = this.peek(this.size < 14 ? this.size : 14);
     const fin = b[0] & 0x80, op = b[0] & 0x0f, masked = b[1] & 0x80;
     let len = b[1] & 0x7f, off = 2;
     if (len === 126) {
@@ -117,15 +178,14 @@ class WebSocket {
     const hdr = off + (masked ? 4 : 0);
     if (this.size < hdr + len) return false;
 
-    const head = Buffer.from(this.take(hdr));
-    const payload = Buffer.from(this.take(len)); // own copy, safe to unmask in place
-    if (masked) {
-      const m = head.subarray(off, off + 4);
-      for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
-    }
+    // socket chunks are never reused by node, so unmasking in place is safe
+    const head = this.take(hdr);
+    const payload = this.take(len);
+    if (masked) unmask(payload, head.subarray(off, off + 4));
 
-    if (op === 0x8) return this.close(1000), false;
-    if (op === 0x9) { this.frame(0xA, [payload]); return true; }
+    if (op === 0x2 && fin) { this.onmessage(payload); return true; } // fast path
+    if (op === 0x8) return this.close(1000);
+    if (op === 0x9) { this.raw(0xA, payload); return true; }
     if (op === 0xA) return true;
     if (op !== 0x0 && op !== 0x1 && op !== 0x2) return this.close(1002);
 
@@ -139,30 +199,54 @@ class WebSocket {
     return true;
   }
 
-  frame(op, parts) {
-    if (this.closed || this.sock.destroyed) return false;
-    let len = 0;
-    for (const p of parts) len += p.length;
-    let h;
-    if (len < 126) { h = Buffer.allocUnsafe(2); h[1] = len; }
-    else if (len < 65536) { h = Buffer.allocUnsafe(4); h[1] = 126; h.writeUInt16BE(len, 2); }
-    else { h = Buffer.allocUnsafe(10); h[1] = 127; h.writeUInt32BE(0, 2); h.writeUInt32BE(len, 6); }
-    h[0] = 0x80 | op;
-    this.sock.cork();
-    this.sock.write(h);
-    let ok = true;
-    for (const p of parts) ok = this.sock.write(p);
-    this.sock.uncork();
-    return ok;
+  // writes are corked and flushed once per event-loop turn (one writev syscall)
+  write(buf) {
+    if (!this.corked) {
+      this.corked = true;
+      this.sock.cork();
+      setImmediate(this.uncork);
+    }
+    this.sock.write(buf);
   }
 
-  send(parts) { return this.frame(0x2, parts); }
+  // a binary frame holding one wisp packet; returns false when the client is backed up
+  packet(type, id, payload) {
+    if (this.closed || this.sock.destroyed) return false;
+    const plen = payload ? payload.length : 0;
+    const len = 5 + plen;
+    const hl = len < 126 ? 2 : len < 65536 ? 4 : 10;
+    const inline = plen <= SMALL;
+    const h = Buffer.allocUnsafe(hl + 5 + (inline ? plen : 0));
+    h[0] = 0x82;
+    if (hl === 2) h[1] = len;
+    else if (hl === 4) { h[1] = 126; h.writeUInt16BE(len, 2); }
+    else { h[1] = 127; h.writeUInt32BE(0, 2); h.writeUInt32BE(len, 6); }
+    h[hl] = type;
+    h.writeUInt32LE(id >>> 0, hl + 1);
+    if (inline) {
+      if (plen) payload.copy(h, hl + 5);
+      this.write(h);
+    } else {
+      this.write(h);
+      this.write(payload);
+    }
+    return this.sock.writableLength < WS_HIGH;
+  }
+
+  raw(op, payload) {
+    if (this.closed || this.sock.destroyed) return;
+    const h = Buffer.allocUnsafe(2 + payload.length);
+    h[0] = 0x80 | op;
+    h[1] = payload.length; // control frames are <= 125 bytes
+    payload.copy(h, 2);
+    this.write(h);
+  }
 
   close(code) {
     if (this.closed) return false;
     const c = Buffer.allocUnsafe(2);
     c.writeUInt16BE(code || 1000);
-    this.frame(0x8, [c]);
+    this.raw(0x8, c);
     this.sock.end();
     this.finish();
     return false;
@@ -177,34 +261,17 @@ class WebSocket {
 }
 
 // ---------- wisp server ----------
-function packetHeader(type, id, extra) {
-  const h = Buffer.allocUnsafe(5 + (extra || 0));
-  h[0] = type;
-  h.writeUInt32LE(id >>> 0, 1);
-  return h;
-}
-
 function handleWisp(ws) {
   const streams = new Map();
   const paused = new Set();
+  const corked = [];
 
-  const sendContinue = (id, n) => {
-    const p = packetHeader(CONTINUE, id, 4);
-    p.writeUInt32LE(n, 5);
-    ws.send([p]);
+  const sendContinue = (id) => {
+    const p = Buffer.allocUnsafe(4);
+    p.writeUInt32LE(BUFFER, 0);
+    ws.packet(CONTINUE, id, p);
   };
-  const sendClose = (id, reason) => {
-    const p = packetHeader(CLOSE, id, 1);
-    p[5] = reason;
-    ws.send([p]);
-  };
-  const sendData = (id, data, s) => {
-    const ok = ws.send([packetHeader(DATA, id), data]);
-    if (!ok && s && s.type === TCP && !s.sock.isPaused()) {
-      s.sock.pause();
-      paused.add(s);
-    }
-  };
+  const sendClose = (id, reason) => ws.packet(CLOSE, id, Buffer.from([reason]));
 
   const closeStream = (id, reason, notify) => {
     const s = streams.get(id);
@@ -212,7 +279,7 @@ function handleWisp(ws) {
     streams.delete(id);
     paused.delete(s);
     s.closed = true;
-    try { s.sock.destroy ? s.sock.destroy() : s.sock.close(); } catch {}
+    try { if (s.sock) s.type === TCP ? s.sock.destroy() : s.sock.close(); } catch {}
     if (notify) sendClose(id, reason);
   };
 
@@ -221,20 +288,33 @@ function handleWisp(ws) {
     paused.clear();
   };
 
+  // flush everything written to remote sockets while parsing one chunk from the client
+  ws.onbatch = () => {
+    for (let i = 0; i < corked.length; i++) {
+      const s = corked[i];
+      s.corked = false;
+      if (!s.closed) s.sock.uncork();
+    }
+    corked.length = 0;
+  };
+
   ws.onclose = () => {
     for (const id of [...streams.keys()]) closeStream(id, R.UNKNOWN, false);
   };
 
   function openTcp(id, host, port) {
-    const sock = net.connect({ host, port });
-    const s = { type: TCP, sock, recv: 0, waiting: false, closed: false };
+    const sock = net.connect({ host, port, lookup, noDelay: true });
+    const s = { type: TCP, sock, recv: 0, waiting: false, corked: false, closed: false };
     streams.set(id, s);
-    sock.setNoDelay(true);
-    sock.setTimeout(CONNECT_TIMEOUT, () => {
-      closeStream(id, R.TIMEOUT, true);
-    });
+    sock.setTimeout(CONNECT_TIMEOUT, () => closeStream(id, R.TIMEOUT, true));
     sock.once('connect', () => sock.setTimeout(0));
-    sock.on('data', (d) => { if (!s.closed) sendData(id, d, s); });
+    sock.on('data', (d) => {
+      if (s.closed) return;
+      if (!ws.packet(DATA, id, d)) {
+        sock.pause();
+        paused.add(s);
+      }
+    });
     sock.on('error', (err) => { if (!s.closed) closeStream(id, errReason(err), true); });
     sock.on('close', () => { if (!s.closed) closeStream(id, R.VOLUNTARY, true); });
   }
@@ -242,13 +322,13 @@ function handleWisp(ws) {
   function openUdp(id, host, port) {
     const s = { type: UDP, sock: null, queue: [], ready: false, closed: false };
     streams.set(id, s);
-    dns.lookup(host, (err, addr, family) => {
+    lookup(host, {}, (err, addr, family) => {
       if (s.closed) return;
       if (err) return closeStream(id, errReason(err), true);
       const sock = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
       s.sock = sock;
       sock.on('error', (e) => { if (!s.closed) closeStream(id, errReason(e), true); });
-      sock.on('message', (m) => { if (!s.closed) sendData(id, m, s); });
+      sock.on('message', (m) => { if (!s.closed) ws.packet(DATA, id, m); });
       sock.connect(port, addr, () => {
         if (s.closed) return;
         s.ready = true;
@@ -258,18 +338,49 @@ function handleWisp(ws) {
     });
   }
 
+  function onTcpData(id, s, payload) {
+    if (!s.corked) {
+      s.corked = true;
+      s.sock.cork();
+      corked.push(s);
+    }
+    s.sock.write(payload);
+    if (++s.recv >= CONTINUE_EVERY && !s.waiting) {
+      if (s.sock.writableLength > REMOTE_HIGH) {
+        s.waiting = true;
+        s.sock.once('drain', () => {
+          s.waiting = false;
+          if (!s.closed) { s.recv = 0; sendContinue(id); }
+        });
+      } else {
+        s.recv = 0;
+        sendContinue(id);
+      }
+    }
+  }
+
   ws.onmessage = (msg) => {
     if (msg.length < 5) return;
     const type = msg[0];
     const id = msg.readUInt32LE(1);
-    const payload = msg.subarray(5);
+
+    if (type === DATA) {
+      const s = streams.get(id);
+      if (!s) return;
+      const payload = msg.subarray(5);
+      if (s.type === TCP) onTcpData(id, s, payload);
+      else if (s.ready) s.sock.send(payload);
+      else s.queue.push(payload);
+      return;
+    }
 
     if (type === CONNECT) {
+      const payload = msg.subarray(5);
       if (id === 0 || payload.length < 3) return sendClose(id, R.INVALID);
       if (streams.has(id)) closeStream(id, R.VOLUNTARY, false);
       const stype = payload[0];
       const port = payload.readUInt16LE(1);
-      let host = payload.subarray(3).toString('utf8').trim();
+      let host = payload.toString('utf8', 3).trim();
       if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
       if (!host || port === 0 || (stype !== TCP && stype !== UDP)) return sendClose(id, R.INVALID);
       try {
@@ -282,35 +393,11 @@ function handleWisp(ws) {
       return;
     }
 
-    const s = streams.get(id);
-    if (!s) return;
-
-    if (type === DATA) {
-      if (s.type === UDP) {
-        if (s.ready) s.sock.send(payload);
-        else s.queue.push(payload);
-        return;
-      }
-      s.sock.write(payload);
-      if (++s.recv >= BUFFER / 2 && !s.waiting) {
-        if (s.sock.writableNeedDrain) {
-          s.waiting = true;
-          s.sock.once('drain', () => {
-            s.waiting = false;
-            if (!s.closed) { s.recv = 0; sendContinue(id, BUFFER); }
-          });
-        } else {
-          s.recv = 0;
-          sendContinue(id, BUFFER);
-        }
-      }
-    } else if (type === CLOSE) {
-      closeStream(id, payload[0] || R.VOLUNTARY, false);
-    }
+    if (type === CLOSE) closeStream(id, msg.length > 5 ? msg[5] : R.VOLUNTARY, false);
   };
 
   // initial CONTINUE on stream 0 tells the client the per-stream buffer size
-  sendContinue(0, BUFFER);
+  sendContinue(0);
 }
 
 // ---------- http(s) server ----------
@@ -325,11 +412,16 @@ const HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'origin', 'referer',
 ]);
 
+// pooled keep-alive connections to upstream sites, with cached dns
+const agentOpts = { keepAlive: true, maxSockets: 256, maxFreeSockets: 64, scheduling: 'lifo', lookup, noDelay: true };
+const httpAgent = new http.Agent(agentOpts);
+const httpsAgent = new https.Agent(agentOpts);
+
 // CORS proxy target: /https://example.com/x, /?url=https://example.com/x,
 // or an absolute-form request from a client using this as a plain http proxy.
 function proxyTarget(req) {
   const raw = req.url || '/';
-  let m = raw.match(/^\/?(https?):\/+(.+)$/i);
+  const m = raw.match(/^\/?(https?):\/+(.+)$/i);
   if (m) return m[1].toLowerCase() + '://' + m[2];
   const q = raw.indexOf('?');
   if (q !== -1) {
@@ -362,20 +454,21 @@ function onRequest(req, res) {
   }
 
   const headers = {};
-  for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
+  for (const k in req.headers) if (!HOP.has(k)) headers[k] = req.headers[k];
   headers.host = url.host;
 
-  const lib = url.protocol === 'https:' ? https : http;
-  const up = lib.request(url, { method: req.method, headers }, (ures) => {
+  const secure = url.protocol === 'https:';
+  const lib = secure ? https : http;
+  const up = lib.request(url, { method: req.method, headers, agent: secure ? httpsAgent : httpAgent }, (ures) => {
     const out = {};
-    for (const [k, v] of Object.entries(ures.headers)) {
+    for (const k in ures.headers) {
       if (HOP.has(k) || k.startsWith('access-control-')) continue;
-      out[k] = v;
+      out[k] = ures.headers[k];
     }
     if (ures.headers.location) {
       try { out.location = '/' + new URL(ures.headers.location, url).href; } catch {}
     }
-    res.writeHead(ures.statusCode, ures.statusMessage, { ...out, ...CORS });
+    res.writeHead(ures.statusCode, ures.statusMessage, Object.assign(out, CORS));
     ures.pipe(res);
   });
   up.setTimeout(30000, () => up.destroy(new Error('upstream timed out')));
@@ -384,7 +477,7 @@ function onRequest(req, res) {
     res.writeHead(502, { ...CORS, 'content-type': 'text/plain' });
     res.end('proxy error: ' + err.message);
   });
-  req.on('aborted', () => up.destroy());
+  res.on('close', () => { if (!res.writableFinished) up.destroy(); });
   req.pipe(up);
 }
 
@@ -392,14 +485,15 @@ function onRequest(req, res) {
 function onConnect(req, sock, head) {
   const m = String(req.url).match(/^\[?([^\]]+?)\]?:(\d+)$/);
   if (!m) return sock.end('HTTP/1.1 400 Bad Request\r\n\r\n');
-  const up = net.connect(+m[2], m[1], () => {
+  sock.setNoDelay(true);
+  const up = net.connect({ host: m[1], port: +m[2], lookup, noDelay: true }, () => {
+    up.setTimeout(0);
     sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) up.write(head);
     up.pipe(sock);
     sock.pipe(up);
   });
   up.setTimeout(CONNECT_TIMEOUT, () => up.destroy());
-  up.once('connect', () => up.setTimeout(0));
   up.on('error', () => {
     if (sock.writable) sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
     else sock.destroy();
@@ -431,9 +525,10 @@ function onUpgrade(req, sock, head) {
 }
 
 const tls = TLS_CERT && TLS_KEY;
+const serverOpts = { noDelay: true, keepAliveTimeout: 30000 };
 const server = tls
-  ? https.createServer({ cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, onRequest)
-  : http.createServer(onRequest);
+  ? https.createServer({ ...serverOpts, cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, onRequest)
+  : http.createServer(serverOpts, onRequest);
 
 server.on('upgrade', onUpgrade);
 server.on('connect', onConnect);

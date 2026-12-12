@@ -1,6 +1,6 @@
 # quick-wisp
 
-Single-file, zero-dependency [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) (v1) server for Node.js. TCP and UDP streams.
+Single-file, zero-dependency [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) (v1) server for Node.js, with TCP and UDP streams, plus a CORS proxy and an HTTPS proxy on the same port.
 
 ## Run
 
@@ -13,6 +13,11 @@ Custom port:
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/gh/ltorl/quick-wisp/wisp.js | node - --port 6001
 ```
+
+## Proxies (same port)
+
+- **CORS proxy:** `http://<ip>:<port>/https://example.com/page` (or `/?url=https://...`). Any method, request bodies forwarded, `Access-Control-Allow-Origin: *`, preflights answered, redirects kept inside the proxy.
+- **HTTPS proxy:** set `http://<ip>:<port>` as your HTTP/HTTPS proxy (`curl -x http://localhost:8080 https://example.com`). Uses `CONNECT` tunnels; plain `http://` proxying works too.
 
 Listens on `0.0.0.0` by default, so it is reachable on `127.0.0.1`, `localhost` and your LAN IP (e.g. `192.168.1.106`). Wisp URL: `ws://<ip>:<port>/`. Plain HTTP requests get `:D`.
 

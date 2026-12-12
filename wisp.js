@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// quick-wisp: a single-file, zero-dependency Wisp v1 server for Node.js.
+// quick-wisp: a single-file, zero-dependency Wisp v1 server for Node.js,
+// plus a CORS proxy (/https://site/...) and an HTTPS (CONNECT) forward proxy.
 // Protocol: https://github.com/MercuryWorkshop/wisp-protocol
 //
 //   curl -fsSL https://cdn.jsdelivr.net/gh/ltorl/quick-wisp/wisp.js | node
@@ -313,9 +314,99 @@ function handleWisp(ws) {
 }
 
 // ---------- http(s) server ----------
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS',
+  'access-control-expose-headers': '*',
+  'access-control-max-age': '86400',
+};
+const HOP = new Set([
+  'host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'origin', 'referer',
+]);
+
+// CORS proxy target: /https://example.com/x, /?url=https://example.com/x,
+// or an absolute-form request from a client using this as a plain http proxy.
+function proxyTarget(req) {
+  const raw = req.url || '/';
+  let m = raw.match(/^\/?(https?):\/+(.+)$/i);
+  if (m) return m[1].toLowerCase() + '://' + m[2];
+  const q = raw.indexOf('?');
+  if (q !== -1) {
+    const u = new URLSearchParams(raw.slice(q)).get('url');
+    if (u && /^https?:\/\//i.test(u)) return u;
+  }
+  return null;
+}
+
 function onRequest(req, res) {
-  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-length': 2 });
-  res.end(':D');
+  const target = proxyTarget(req);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      ...CORS,
+      'access-control-allow-headers': req.headers['access-control-request-headers'] || '*',
+    });
+    return res.end();
+  }
+
+  if (!target) {
+    res.writeHead(200, { ...CORS, 'content-type': 'text/plain; charset=utf-8', 'content-length': 2 });
+    return res.end(':D');
+  }
+
+  let url;
+  try { url = new URL(target); } catch {
+    res.writeHead(400, { ...CORS, 'content-type': 'text/plain' });
+    return res.end('bad url');
+  }
+
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
+  headers.host = url.host;
+
+  const lib = url.protocol === 'https:' ? https : http;
+  const up = lib.request(url, { method: req.method, headers }, (ures) => {
+    const out = {};
+    for (const [k, v] of Object.entries(ures.headers)) {
+      if (HOP.has(k) || k.startsWith('access-control-')) continue;
+      out[k] = v;
+    }
+    if (ures.headers.location) {
+      try { out.location = '/' + new URL(ures.headers.location, url).href; } catch {}
+    }
+    res.writeHead(ures.statusCode, ures.statusMessage, { ...out, ...CORS });
+    ures.pipe(res);
+  });
+  up.setTimeout(30000, () => up.destroy(new Error('upstream timed out')));
+  up.on('error', (err) => {
+    if (res.headersSent) return res.destroy();
+    res.writeHead(502, { ...CORS, 'content-type': 'text/plain' });
+    res.end('proxy error: ' + err.message);
+  });
+  req.on('aborted', () => up.destroy());
+  req.pipe(up);
+}
+
+// HTTPS forward proxy: CONNECT host:port tunnels (browser / curl -x proxy setting).
+function onConnect(req, sock, head) {
+  const m = String(req.url).match(/^\[?([^\]]+?)\]?:(\d+)$/);
+  if (!m) return sock.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  const up = net.connect(+m[2], m[1], () => {
+    sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head && head.length) up.write(head);
+    up.pipe(sock);
+    sock.pipe(up);
+  });
+  up.setTimeout(CONNECT_TIMEOUT, () => up.destroy());
+  up.once('connect', () => up.setTimeout(0));
+  up.on('error', () => {
+    if (sock.writable) sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    else sock.destroy();
+  });
+  up.on('close', () => sock.destroy());
+  sock.on('error', () => up.destroy());
+  sock.on('close', () => up.destroy());
 }
 
 function onUpgrade(req, sock, head) {
@@ -345,6 +436,7 @@ const server = tls
   : http.createServer(onRequest);
 
 server.on('upgrade', onUpgrade);
+server.on('connect', onConnect);
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') console.error(`[quick-wisp] port ${PORT} is already in use, try --port <other>`);
   else console.error('[quick-wisp]', err.message);
@@ -364,4 +456,5 @@ server.listen(PORT, HOST, () => {
   }
   console.log(`quick-wisp listening on ${HOST}:${PORT}`);
   for (const a of addrs) console.log(`  ${wss}://${a}:${PORT}/`);
+  console.log(`cors proxy: ${tls ? 'https' : 'http'}://localhost:${PORT}/https://example.com`);
 });

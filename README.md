@@ -27,11 +27,11 @@ Listens on `0.0.0.0` by default, so it is reachable on `127.0.0.1`, `localhost` 
 |------|-----|---------|
 | `--port` | `PORT` | `8080` |
 | `--host` | `HOST` | `0.0.0.0` |
-| `--workers` | `WORKERS` | one per CPU core (each uses ~50 MB RAM; `1` = single process) |
+| `--workers` | `WORKERS` | one per CPU core, up to 4 (each uses ~50 MB RAM; `1` = single process) |
 | `--cert` / `--key` | `TLS_CERT` / `TLS_KEY` | off (PEM paths; enables https/wss) |
 
 ## Multi-core
 
-By default one worker process runs per CPU core and new connections are handed out round-robin. A single Wisp connection (one browser tab/client) always stays on one core, so this helps when several clients use the server at once. When piped (`curl | node`) the program writes its own source to a temp folder for the workers and deletes it on exit.
+By default one worker process runs per CPU core (up to 4; set `--workers` for more) and new connections are handed out round-robin. A single Wisp connection (one browser tab/client) always stays on one core, so this helps when several clients use the server at once. When piped (`curl | node`) the program writes its own source to a temp folder for the workers and deletes it on exit.
 
 Requires Node 14+.

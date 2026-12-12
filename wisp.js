@@ -7,7 +7,7 @@
 //   curl -fsSL https://cdn.jsdelivr.net/gh/ltorl/quick-wisp/wisp.js | node - --port 8080
 //
 // Options (flags or env): --port/PORT (default 8080), --host/HOST (default 0.0.0.0),
-//   --workers/WORKERS (default: one per CPU core, max 4; 1 = single process),
+//   --workers/WORKERS (default: one per CPU core, 1 = single process),
 //   TLS_CERT + TLS_KEY (paths to PEM files) to serve over https/wss.
 'use strict';
 
@@ -39,7 +39,7 @@ function main() {
   const TLS_CERT = arg('cert') || process.env.TLS_CERT;
   const TLS_KEY = arg('key') || process.env.TLS_KEY;
   const CORES = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
-  const WORKERS = Math.max(1, parseInt(arg('workers') || process.env.WORKERS, 10) || Math.min(CORES, 4));
+  const WORKERS = Math.max(1, parseInt(arg('workers') || process.env.WORKERS, 10) || CORES);
 
   // more threads for getaddrinfo (dns.lookup); must be set before the pool starts
   if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = WORKERS > 1 ? '16' : '64';
